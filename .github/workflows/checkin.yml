@@ -23,8 +23,8 @@ jobs:
     # 多账号串行：每个账号最坏 ~timeout(180s)+浏览器开销，放宽到 60 分钟
     timeout-minutes: 60
     env:
-      # 可用同名 Variable 覆盖；脚本中优先于 HOHAI_PROXY
-      HOHAI_SINGBOX_PROXY: ${{ vars.HOHAI_SINGBOX_PROXY || 'http://127.0.0.1:7890' }}
+      # 脚本和 Chrome 统一连接本地 sing-box；远端节点由 HOHAI_SOCKS5_URL 配置
+      HOHAI_SINGBOX_PROXY: "http://127.0.0.1:7890"
     steps:
       - uses: actions/checkout@v4
 
@@ -89,26 +89,44 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/sing-box-${version}-linux-amd64/sing-box" /usr/local/bin/sing-box
           sing-box version
 
-      - name: 启动 sing-box（固定出口）
+      - name: 启动 sing-box（固定 SOCKS5 出口）
         env:
-          SINGBOX_CONFIG: ${{ secrets.SINGBOX_CONFIG }}
+          HOHAI_SOCKS5_URL: ${{ secrets.HOHAI_SOCKS5_URL }}
         run: |
           set -euo pipefail
-          if [ -z "$SINGBOX_CONFIG" ]; then
-            echo "::error::缺少 Secret SINGBOX_CONFIG（完整 sing-box JSON 配置）"
+          if [ -z "$HOHAI_SOCKS5_URL" ]; then
+            echo "::error::缺少 Secret HOHAI_SOCKS5_URL"
             exit 1
           fi
-          printf '%s' "$SINGBOX_CONFIG" > "$RUNNER_TEMP/sing-box.json"
           python - "$RUNNER_TEMP/sing-box.json" <<'PY'
-          import json, sys
-          with open(sys.argv[1], encoding="utf-8") as fh:
-              config = json.load(fh)
-          final = config.get("route", {}).get("final")
-          if not final:
-              raise SystemExit("SINGBOX_CONFIG 必须设置 route.final 为固定节点 tag")
-          outbound = next((o for o in config.get("outbounds", []) if o.get("tag") == final), None)
-          if outbound and outbound.get("type") in {"selector", "urltest", "loadbalance"}:
-              raise SystemExit("route.final 不能指向 selector/urltest/loadbalance，请直接填具体节点 tag")
+          import json, os, sys
+          from urllib.parse import unquote, urlsplit
+
+          url = urlsplit(os.environ["HOHAI_SOCKS5_URL"])
+          if url.scheme not in {"socks5", "socks5h"} or not url.hostname or not url.port:
+              raise SystemExit("HOHAI_SOCKS5_URL 格式应为 socks5://user:password@HOST:PORT")
+
+          config = {
+              "log": {"level": "info", "timestamp": True},
+              "inbounds": [{
+                  "type": "mixed",
+                  "tag": "mixed-in",
+                  "listen": "127.0.0.1",
+                  "listen_port": 7890,
+              }],
+              "outbounds": [{
+                  "type": "socks",
+                  "tag": "FIXED_NODE",
+                  "server": url.hostname,
+                  "server_port": url.port,
+                  "version": "5",
+                  "username": unquote(url.username or ""),
+                  "password": unquote(url.password or ""),
+              }],
+              "route": {"final": "FIXED_NODE", "auto_detect_interface": True},
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              json.dump(config, fh, ensure_ascii=False)
           PY
           sing-box check -c "$RUNNER_TEMP/sing-box.json"
           nohup sing-box run -c "$RUNNER_TEMP/sing-box.json" > "$RUNNER_TEMP/sing-box.log" 2>&1 &
