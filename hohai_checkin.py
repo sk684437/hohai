@@ -1118,7 +1118,7 @@ def browser_checkin(config: dict, token: str) -> dict:
                 return result
 
             deadline = time.time() + budget
-            next_click = time.time() + 3
+            next_click = time.time() + 6
             last_dialog = ""
             last_dialog_log = ""
             reopened = 0
@@ -1224,20 +1224,44 @@ def browser_checkin(config: dict, token: str) -> dict:
 
                     if failed and dialog_text != last_dialog:
                         last_dialog = dialog_text
-                        log("Turnstile 返回验证失败，重置组件重试")
+                        log("Turnstile 返回验证失败，关闭弹窗重新尝试")
 
-                        if not _reset_turnstile_sb(sb) and reopened < 3:
-                            reopened += 1
-                            log(
-                                "重置无效，关闭弹窗重新打开"
-                                f"（第 {reopened} 次）"
+                        reopened += 1
+
+                        if reopened > 3:
+                            result["reason"] = (
+                                "Turnstile 验证失败"
+                                "（节点 IP 可能被 Cloudflare 风控）"
                             )
-                            _close_dialog_sb(sb)
-                            time.sleep(2)
-                            _click_checkin_button_sb(sb)
+                            log(result["reason"])
+                            return result
 
-                        next_click = time.time() + 5
+                        log(f"重新打开签到弹窗（第 {reopened} 次）")
+                        _close_dialog_sb(sb)
                         time.sleep(2)
+
+                        if reopened >= 2:
+                            log("刷新面板后重新打开签到弹窗")
+                            try:
+                                sb.driver.refresh()
+                                sb.wait_for_ready_state_complete()
+                            except Exception:
+                                pass
+
+                            _wait_card_sb(sb, 30)
+                            time.sleep(1)
+
+                            try:
+                                if "今日已签到" in sb.get_text(CARD):
+                                    result.update(ok=True, already=True)
+                                    log("刷新后显示「今日已签到」")
+                                    return result
+                            except Exception:
+                                pass
+
+                        _click_checkin_button_sb(sb)
+                        next_click = time.time() + 6
+                        time.sleep(3)
                         continue
 
                     if not failed:
@@ -1248,7 +1272,7 @@ def browser_checkin(config: dict, token: str) -> dict:
 
                         if coords:
                             if _click_turnstile_sb(sb, coords):
-                                next_click = time.time() + 10
+                                next_click = time.time() + 20
                                 continue
                         elif time.time() - last_diag > 10:
                             last_diag = time.time()
