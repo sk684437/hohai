@@ -94,35 +94,185 @@ return null;
 """
 
 TS_COORDS_JS = """
-var frames = document.querySelectorAll(
-  'iframe[src*="challenges.cloudflare.com"]'
-);
-var hit = null;
-var bestArea = 0;
+function scanTurnstile(root, hits) {
+  var frames;
 
-for (var i = 0; i < frames.length; i++) {
-  var rect = frames[i].getBoundingClientRect();
-  var area = rect.width * rect.height;
+  try {
+    frames = root.querySelectorAll('iframe');
+  } catch (e) {
+    frames = [];
+  }
 
-  if (rect.width > 10 && rect.height > 10 && area > bestArea) {
-    bestArea = area;
-    hit = frames[i];
+  for (var i = 0; i < frames.length; i++) {
+    var frame = frames[i];
+    var src = frame.src || frame.getAttribute('src') || '';
+    var rect = frame.getBoundingClientRect();
+
+    if (
+      src.indexOf('challenges.cloudflare.com') !== -1 &&
+      rect.width > 10 &&
+      rect.height > 10
+    ) {
+      hits.push({ kind: 'iframe', rect: rect });
+    }
+  }
+
+  var all;
+
+  try {
+    all = root.querySelectorAll('*');
+  } catch (e) {
+    all = [];
+  }
+
+  for (var j = 0; j < all.length; j++) {
+    if (all[j].shadowRoot) {
+      try {
+        scanTurnstile(all[j].shadowRoot, hits);
+      } catch (e) {}
+    }
+  }
+
+  for (var k = 0; k < frames.length; k++) {
+    try {
+      if (frames[k].contentDocument) {
+        scanTurnstile(frames[k].contentDocument, hits);
+      }
+    } catch (e) {}
   }
 }
 
-if (!hit) {
+var hits = [];
+scanTurnstile(document, hits);
+
+if (!hits.length) {
+  var selectors = [
+    '.cf-turnstile',
+    '[id*="turnstile"]',
+    '[class*="turnstile"]',
+    'input[name="cf-turnstile-response"]'
+  ];
+
+  for (var s = 0; s < selectors.length; s++) {
+    var nodes = document.querySelectorAll(selectors[s]);
+
+    for (var n = 0; n < nodes.length; n++) {
+      var rect = nodes[n].getBoundingClientRect();
+
+      if (rect.width > 30 && rect.height > 20) {
+        hits.push({ kind: 'container', rect: rect });
+      }
+    }
+  }
+}
+
+if (!hits.length) {
   return null;
 }
 
-var box = hit.getBoundingClientRect();
+var best = hits[0];
+var bestArea = best.rect.width * best.rect.height;
+
+for (var h = 1; h < hits.length; h++) {
+  var area = hits[h].rect.width * hits[h].rect.height;
+
+  if (area > bestArea) {
+    best = hits[h];
+    bestArea = area;
+  }
+}
+
+var box = best.rect;
 
 return {
+  kind: best.kind,
   cx: Math.round(box.left + Math.min(30, box.width / 2)),
   cy: Math.round(box.top + box.height / 2),
+  width: Math.round(box.width),
+  height: Math.round(box.height),
   screenX: window.screenX || 0,
   screenY: window.screenY || 0,
   outerHeight: window.outerHeight || 0,
   innerHeight: window.innerHeight || 0
+};
+"""
+
+TS_DEBUG_JS = """
+function collectFrames(root, out) {
+  var frames;
+
+  try {
+    frames = root.querySelectorAll('iframe');
+  } catch (e) {
+    frames = [];
+  }
+
+  for (var i = 0; i < frames.length; i++) {
+    var rect = frames[i].getBoundingClientRect();
+    out.push({
+      src: String(
+        frames[i].src ||
+        frames[i].getAttribute('src') ||
+        ''
+      ).slice(0, 140),
+      w: Math.round(rect.width),
+      h: Math.round(rect.height),
+      x: Math.round(rect.left),
+      y: Math.round(rect.top)
+    });
+  }
+
+  var all;
+
+  try {
+    all = root.querySelectorAll('*');
+  } catch (e) {
+    all = [];
+  }
+
+  for (var j = 0; j < all.length; j++) {
+    if (all[j].shadowRoot) {
+      try {
+        collectFrames(all[j].shadowRoot, out);
+      } catch (e) {}
+    }
+  }
+
+  for (var k = 0; k < frames.length; k++) {
+    try {
+      if (frames[k].contentDocument) {
+        collectFrames(frames[k].contentDocument, out);
+      }
+    } catch (e) {}
+  }
+}
+
+var out = [];
+collectFrames(document, out);
+
+var widgets = document.querySelectorAll(
+  '.cf-turnstile, [id*="turnstile"], [class*="turnstile"], ' +
+  'input[name="cf-turnstile-response"]'
+);
+var summary = [];
+
+for (var t = 0; t < widgets.length; t++) {
+  var rect = widgets[t].getBoundingClientRect();
+  summary.push({
+    tag: widgets[t].tagName,
+    id: widgets[t].id || '',
+    cls: String(widgets[t].className || '').slice(0, 80),
+    w: Math.round(rect.width),
+    h: Math.round(rect.height)
+  });
+}
+
+return {
+  frameCount: out.length,
+  frames: out.slice(0, 8),
+  turnstileCount: summary.length,
+  turnstile: summary.slice(0, 8),
+  hasTurnstile: !!window.turnstile
 };
 """
 
@@ -970,8 +1120,10 @@ def browser_checkin(config: dict, token: str) -> dict:
             deadline = time.time() + budget
             next_click = time.time() + 3
             last_dialog = ""
+            last_dialog_log = ""
             reopened = 0
-            last_note = 0.0
+            last_diag = 0.0
+            next_cdp_click = time.time() + 15
 
             while time.time() < deadline:
                 try:
@@ -1056,10 +1208,9 @@ def browser_checkin(config: dict, token: str) -> dict:
                     except Exception:
                         pass
 
-                    if time.time() - last_note > 10:
-                        last_note = time.time()
-                        if dialog_text:
-                            log(f"弹窗：{dialog_text[:160]}")
+                    if dialog_text and dialog_text != last_dialog_log:
+                        last_dialog_log = dialog_text
+                        log(f"弹窗：{dialog_text[:160]}")
 
                     failed = any(
                         text in dialog_text
@@ -1094,9 +1245,37 @@ def browser_checkin(config: dict, token: str) -> dict:
 
                     if not failed and time.time() >= next_click:
                         coords = _turnstile_coords_sb(sb)
-                        if coords and _click_turnstile_sb(sb, coords):
-                            next_click = time.time() + 10
-                            continue
+
+                        if coords:
+                            if _click_turnstile_sb(sb, coords):
+                                next_click = time.time() + 10
+                                continue
+                        elif time.time() - last_diag > 10:
+                            last_diag = time.time()
+
+                            try:
+                                diag = sb.driver.execute_script(TS_DEBUG_JS)
+                                log(
+                                    "Turnstile 定位诊断："
+                                    + json.dumps(
+                                        diag,
+                                        ensure_ascii=False,
+                                    )[:400]
+                                )
+                            except Exception as exc:
+                                log(f"Turnstile 定位诊断失败：{exc}")
+
+                            try:
+                                if (
+                                    hasattr(sb, "cdp")
+                                    and hasattr(sb.cdp, "click_captcha")
+                                    and time.time() >= next_cdp_click
+                                ):
+                                    next_cdp_click = time.time() + 15
+                                    log("尝试 sb.cdp.click_captcha() 兜底")
+                                    sb.cdp.click_captcha()
+                            except Exception as exc:
+                                log(f"cdp click_captcha 失败：{exc}")
 
                     time.sleep(1)
 
