@@ -22,6 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     # 多账号串行：每个账号最坏 ~timeout(180s)+浏览器开销，放宽到 60 分钟
     timeout-minutes: 60
+    env:
+      # 可用同名 Variable 覆盖；脚本中优先于 HOHAI_PROXY
+      HOHAI_SINGBOX_PROXY: ${{ vars.HOHAI_SINGBOX_PROXY || 'http://127.0.0.1:7890' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -74,6 +77,54 @@ jobs:
             | python -c "import json,sys; print(json.load(sys.stdin).get('total_count', '?'))")
           echo "仓库现有运行记录总数：$rest（含本次）"
 
+      - name: 安装 sing-box
+        run: |
+          set -euo pipefail
+          version=$(curl -fsSL --retry 3 https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | python -c "import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))")
+          echo "安装 sing-box $version"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/sing-box.tar.gz" \
+            "https://github.com/SagerNet/sing-box/releases/download/v${version}/sing-box-${version}-linux-amd64.tar.gz"
+          tar -xzf "$RUNNER_TEMP/sing-box.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/sing-box-${version}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          sing-box version
+
+      - name: 启动 sing-box（固定出口）
+        env:
+          SINGBOX_CONFIG: ${{ secrets.SINGBOX_CONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SINGBOX_CONFIG" ]; then
+            echo "::error::缺少 Secret SINGBOX_CONFIG（完整 sing-box JSON 配置）"
+            exit 1
+          fi
+          printf '%s' "$SINGBOX_CONFIG" > "$RUNNER_TEMP/sing-box.json"
+          python - "$RUNNER_TEMP/sing-box.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              config = json.load(fh)
+          final = config.get("route", {}).get("final")
+          if not final:
+              raise SystemExit("SINGBOX_CONFIG 必须设置 route.final 为固定节点 tag")
+          outbound = next((o for o in config.get("outbounds", []) if o.get("tag") == final), None)
+          if outbound and outbound.get("type") in {"selector", "urltest", "loadbalance"}:
+              raise SystemExit("route.final 不能指向 selector/urltest/loadbalance，请直接填具体节点 tag")
+          PY
+          sing-box check -c "$RUNNER_TEMP/sing-box.json"
+          nohup sing-box run -c "$RUNNER_TEMP/sing-box.json" > "$RUNNER_TEMP/sing-box.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/sing-box.pid"
+          for _ in $(seq 1 30); do
+            if ip=$(curl -fsS --max-time 5 --proxy "$HOHAI_SINGBOX_PROXY" https://api.ipify.org); then
+              printf '%s' "$ip" > "$RUNNER_TEMP/hohai_egress_ip"
+              echo "::add-mask::$ip"
+              echo "sing-box 固定出口已就绪"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/sing-box.log"
+          exit 1
+
       - name: 准备真实 Chrome 与虚拟屏
         run: |
           set -e
@@ -90,8 +141,8 @@ jobs:
           sudo apt-get install -y -qq xvfb fonts-noto-cjk >/dev/null
           google-chrome --version
           echo "---"
-          # Turnstile 的挑战域名必须直连可达，否则盾永远过不去
-          curl -s -o /dev/null -w "challenges.cloudflare.com -> %{http_code}\n" https://challenges.cloudflare.com/turnstile/v0/api.js || true
+          # 通过同一个 sing-box 出口检查 Turnstile 挑战域名
+          curl --proxy "$HOHAI_SINGBOX_PROXY" -s -o /dev/null -w "challenges.cloudflare.com -> %{http_code}\n" https://challenges.cloudflare.com/turnstile/v0/api.js || true
 
       - name: 安装 Python 依赖
         run: |
@@ -123,6 +174,21 @@ jobs:
         run: |
           xvfb-run -a -s "-screen 0 1920x1080x24" python -u hohai_checkin.py
 
+      - name: 校验签到前后出口 IP 未变化
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f "$RUNNER_TEMP/hohai_egress_ip" ]; then
+            exit 0
+          fi
+          before=$(cat "$RUNNER_TEMP/hohai_egress_ip")
+          after=$(curl -fsS --retry 3 --max-time 15 --proxy "$HOHAI_SINGBOX_PROXY" https://api.ipify.org)
+          if [ "$before" != "$after" ]; then
+            echo "::error::签到前后出口 IP 不一致，请检查 sing-box 是否使用了自动切换分组"
+            exit 1
+          fi
+          echo "签到前后出口 IP 一致"
+
       - name: 📝 更新 README 时间 (防止 Action 休眠)
         if: always()
         run: |
@@ -141,3 +207,10 @@ jobs:
         with:
           path: logs
           key: hohai-state-${{ github.run_id }}
+
+      - name: 停止 sing-box
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/sing-box.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/sing-box.pid")" 2>/dev/null || true
+          fi
