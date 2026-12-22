@@ -2,33 +2,27 @@ name: HOHAI 每日签到
 
 on:
   schedule:
-    # UTC 16:05 = 北京时间 00:05，每天一次
-    # GitHub 的定时任务高峰期会延迟 5~30 分钟，属正常现象
+    # UTC 16:05 = 北京时间 00:05
     - cron: "5 16 * * *"
   workflow_dispatch:
 
-# 同一时间只跑一个，避免两次运行同时点签到
 concurrency:
   group: hohai-checkin
   cancel-in-progress: false
 
 permissions:
-  contents: write  # 🚨 修改为 write 以允许更新 README 保活
-  # 删历史 run 需要它：删 run 会连它的日志和 artifact 一起清掉
+  contents: write
   actions: write
 
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    # 多账号串行：每个账号最坏 ~timeout(180s)+浏览器开销，放宽到 60 分钟
     timeout-minutes: 60
-    env:
-      # 脚本和 Chrome 统一连接本地 sing-box；远端节点由 HOHAI_SOCKS5_URL 配置
-      HOHAI_SINGBOX_PROXY: "http://127.0.0.1:7890"
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: 恢复当日签到结果缓存（同日重跑时「今日已签到」账号回显奖励/余额）
+      - name: 恢复当日签到结果缓存
         uses: actions/cache/restore@v4
         with:
           path: logs
@@ -41,144 +35,139 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: 清理历史运行记录（只留本次）
-        # 每次 run 都是干净机器，会堆的是历史 run 本身：记录、日志、artifact。
-        # 把本次之外的 run 全删掉，仓库里就只剩最新一份。
+      - name: 清理历史运行记录
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          # +e：curl 偶发失败不该让整步中断（GitHub 默认 shell 自带 -e）
           set +e -uo pipefail
+
           api="https://api.github.com/repos/${{ github.repository }}"
           auth="Authorization: Bearer $GH_TOKEN"
           total=0
-          # 一直拉第 1 页：上一批删掉后后面的会顶上来，翻页反而会漏
+
           for _round in 1 2 3 4 5 6 7 8 9 10; do
-            ids=$(curl -sS -H "$auth" -H "Accept: application/vnd.github+json" \
+            ids=$(curl -sS \
+              -H "$auth" \
+              -H "Accept: application/vnd.github+json" \
               "$api/actions/workflows/checkin.yml/runs?per_page=100&page=1" \
               | python -c "import json,sys; print('\n'.join(str(r['id']) for r in json.load(sys.stdin).get('workflow_runs', []) if str(r['id']) != sys.argv[1]))" "$RUN_ID")
+
             if [ -z "$ids" ]; then
               break
             fi
+
             for id in $ids; do
-              code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" "$api/actions/runs/$id")
+              code=$(curl -sS \
+                -o /dev/null \
+                -w '%{http_code}' \
+                -X DELETE \
+                -H "$auth" \
+                "$api/actions/runs/$id")
+
               echo "删除 run $id -> $code"
+
               if [ "$code" = "403" ] || [ "$code" = "404" ]; then
-                echo "没有 actions:write 权限或该 run 已不存在，停止清理"
+                echo "没有权限或该 run 已不存在，停止清理"
                 break 2
               fi
+
               total=$((total + 1))
             done
           done
+
           echo "已清理 $total 条历史运行，只留本次（run $RUN_ID）"
-          rest=$(curl -sS -H "$auth" "$api/actions/workflows/checkin.yml/runs?per_page=1" \
-            | python -c "import json,sys; print(json.load(sys.stdin).get('total_count', '?'))")
-          echo "仓库现有运行记录总数：$rest（含本次）"
 
-      - name: 安装 sing-box
-        run: |
-          set -euo pipefail
-          version=$(curl -fsSL --retry 3 https://api.github.com/repos/SagerNet/sing-box/releases/latest \
-            | python -c "import json,sys; print(json.load(sys.stdin)['tag_name'].lstrip('v'))")
-          echo "安装 sing-box $version"
-          curl -fL --retry 3 -o "$RUNNER_TEMP/sing-box.tar.gz" \
-            "https://github.com/SagerNet/sing-box/releases/download/v${version}/sing-box-${version}-linux-amd64.tar.gz"
-          tar -xzf "$RUNNER_TEMP/sing-box.tar.gz" -C "$RUNNER_TEMP"
-          sudo install -m 0755 "$RUNNER_TEMP/sing-box-${version}-linux-amd64/sing-box" /usr/local/bin/sing-box
-          sing-box version
-
-      - name: 启动 sing-box（固定 SOCKS5 出口）
+      - name: 设置固定出口（sing-box）
         env:
-          HOHAI_SOCKS5_URL: ${{ secrets.HOHAI_SOCKS5_URL }}
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+        run: |
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+
+      - name: 核验 sing-box 固定出口
         run: |
           set -euo pipefail
-          if [ -z "$HOHAI_SOCKS5_URL" ]; then
-            echo "::error::缺少 Secret HOHAI_SOCKS5_URL"
+
+          if [ "${IS_PROXY:-false}" != "true" ]; then
+            echo "::error::sing-box 代理未启用，请检查 Secret NODE_LINK"
             exit 1
           fi
-          python - "$RUNNER_TEMP/sing-box.json" <<'PY'
-          import json, os, sys
-          from urllib.parse import unquote, urlsplit
 
-          url = urlsplit(os.environ["HOHAI_SOCKS5_URL"])
-          if url.scheme not in {"socks5", "socks5h"} or not url.hostname or not url.port:
-              raise SystemExit("HOHAI_SOCKS5_URL 格式应为 socks5://user:password@HOST:PORT")
+          if [ -z "${PROXY_SERVER:-}" ]; then
+            echo "::error::未获取到 PROXY_SERVER"
+            exit 1
+          fi
 
-          config = {
-              "log": {"level": "info", "timestamp": True},
-              "inbounds": [{
-                  "type": "mixed",
-                  "tag": "mixed-in",
-                  "listen": "127.0.0.1",
-                  "listen_port": 7890,
-              }],
-              "outbounds": [{
-                  "type": "socks",
-                  "tag": "FIXED_NODE",
-                  "server": url.hostname,
-                  "server_port": url.port,
-                  "version": "5",
-                  "username": unquote(url.username or ""),
-                  "password": unquote(url.password or ""),
-              }],
-              "route": {"final": "FIXED_NODE", "auto_detect_interface": True},
-          }
-          with open(sys.argv[1], "w", encoding="utf-8") as fh:
-              json.dump(config, fh, ensure_ascii=False)
-          PY
-          sing-box check -c "$RUNNER_TEMP/sing-box.json"
-          nohup sing-box run -c "$RUNNER_TEMP/sing-box.json" > "$RUNNER_TEMP/sing-box.log" 2>&1 &
-          echo $! > "$RUNNER_TEMP/sing-box.pid"
-          for _ in $(seq 1 30); do
-            if ip=$(curl -fsS --max-time 5 --proxy "$HOHAI_SINGBOX_PROXY" https://api.ipify.org); then
-              printf '%s' "$ip" > "$RUNNER_TEMP/hohai_egress_ip"
-              echo "::add-mask::$ip"
-              echo "sing-box 固定出口已就绪"
-              exit 0
-            fi
-            sleep 1
-          done
-          cat "$RUNNER_TEMP/sing-box.log"
-          exit 1
+          echo "本地 sing-box 入口：$PROXY_SERVER"
+
+          current_ip=$(curl -fsS \
+            --retry 3 \
+            --max-time 20 \
+            --proxy "$PROXY_SERVER" \
+            https://api.ipify.org)
+
+          if [ -z "$current_ip" ]; then
+            echo "::error::未能获取固定出口 IP"
+            exit 1
+          fi
+
+          echo "当前固定出口 IP：$current_ip"
+          echo "HOHAI_EXPECTED_IP=$current_ip" >> "$GITHUB_ENV"
 
       - name: 准备真实 Chrome 与虚拟屏
         run: |
           set -e
+
           if ! command -v google-chrome >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq wget gnupg
-            wget -q -O - https://dl.google.com/linux/linux_signing_key.pub \
-              | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+
+            wget -q -O - \
+              https://dl.google.com/linux/linux_signing_key.pub \
+              | sudo gpg --dearmor \
+                -o /usr/share/keyrings/google-chrome.gpg
+
             echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
-              | sudo tee /etc/apt/sources.list.d/google-chrome.list >/dev/null
+              | sudo tee \
+                /etc/apt/sources.list.d/google-chrome.list \
+                >/dev/null
+
             sudo apt-get update -qq
             sudo apt-get install -y -qq google-chrome-stable
           fi
-          sudo apt-get install -y -qq xvfb fonts-noto-cjk >/dev/null
+
+          sudo apt-get install -y -qq \
+            xvfb \
+            fonts-noto-cjk \
+            >/dev/null
+
           google-chrome --version
           echo "---"
-          # 通过同一个 sing-box 出口检查 Turnstile 挑战域名
-          curl --proxy "$HOHAI_SINGBOX_PROXY" -s -o /dev/null -w "challenges.cloudflare.com -> %{http_code}\n" https://challenges.cloudflare.com/turnstile/v0/api.js || true
+
+          curl -fsS \
+            --proxy "$PROXY_SERVER" \
+            -o /dev/null \
+            -w "challenges.cloudflare.com -> %{http_code}\n" \
+            https://challenges.cloudflare.com/turnstile/v0/api.js \
+            || true
 
       - name: 安装 Python 依赖
         run: |
           python -m pip install --upgrade pip -q
-          pip install -q -r requirements.txt
+          pip install -q -r requirements.txt PySocks
 
-      - name: 执行签到（真实 Chrome + CDP 接管，xvfb 虚拟屏）
+      - name: 执行签到
         env:
           TZ: Asia/Shanghai
-          # —— 多账号（推荐）：Secret HOHAI_ACCOUNTS，格式 `用户名1:密码1;用户名2:密码2` ——
+
           HOHAI_ACCOUNTS: ${{ secrets.HOHAI_ACCOUNTS }}
-          # —— 单账号（兼容旧配置；配了 HOHAI_ACCOUNTS 时可留空）——
           HOHAI_USERNAME: ${{ secrets.HOHAI_USERNAME }}
           HOHAI_PASSWORD: ${{ secrets.HOHAI_PASSWORD }}
-          # 注意：Secret 名叫 TG_BOT_TOKEN，脚本读的环境变量叫 HOHAI_TG_BOT_TOKEN
+
           HOHAI_TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           HOHAI_TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          # —— 可选（同名 Variables；没建就是空，脚本自动用默认值）——
+
           HOHAI_BASE_URL: ${{ vars.HOHAI_BASE_URL }}
           HOHAI_PROXY: ${{ vars.HOHAI_PROXY }}
           HOHAI_TG_PROXY: ${{ vars.HOHAI_TG_PROXY }}
@@ -187,48 +176,82 @@ jobs:
           HOHAI_USE_CDP: ${{ vars.HOHAI_USE_CDP }}
           HOHAI_NO_SANDBOX: ${{ vars.HOHAI_NO_SANDBOX }}
           HOHAI_ACCOUNT_DELAY: ${{ vars.HOHAI_ACCOUNT_DELAY }}
-          # 已签到时不重复推 TG（本地计划任务与 Actions 双跑时只推一次）
-          HOHAI_QUIET_ALREADY: "true"
-        run: |
-          xvfb-run -a -s "-screen 0 1920x1080x24" python -u hohai_checkin.py
 
-      - name: 校验签到前后出口 IP 未变化
+          HOHAI_QUIET_ALREADY: "true"
+
+        run: |
+          echo "签到使用的本地代理：$PROXY_SERVER"
+          echo "期望固定出口 IP：$HOHAI_EXPECTED_IP"
+
+          xvfb-run -a \
+            -s "-screen 0 1920x1080x24" \
+            python -u hohai_checkin.py
+
+      - name: 校验签到后出口 IP 未变化
         if: always()
         run: |
           set -euo pipefail
-          if [ ! -f "$RUNNER_TEMP/hohai_egress_ip" ]; then
+
+          if [ -z "${HOHAI_EXPECTED_IP:-}" ]; then
             exit 0
           fi
-          before=$(cat "$RUNNER_TEMP/hohai_egress_ip")
-          after=$(curl -fsS --retry 3 --max-time 15 --proxy "$HOHAI_SINGBOX_PROXY" https://api.ipify.org)
-          if [ "$before" != "$after" ]; then
-            echo "::error::签到前后出口 IP 不一致，请检查 sing-box 是否使用了自动切换分组"
+
+          after_ip=$(curl -fsS \
+            --retry 3 \
+            --max-time 20 \
+            --proxy "$PROXY_SERVER" \
+            https://api.ipify.org)
+
+          echo "签到前出口 IP：$HOHAI_EXPECTED_IP"
+          echo "签到后出口 IP：$after_ip"
+
+          if [ "$after_ip" != "$HOHAI_EXPECTED_IP" ]; then
+            echo "::error::签到前后出口 IP 不一致"
             exit 1
           fi
+
           echo "签到前后出口 IP 一致"
 
-      - name: 📝 更新 README 时间 (防止 Action 休眠)
+      - name: 更新 README 时间防止 Action 休眠
         if: always()
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name \
+            "github-actions[bot]"
+
+          git config --global user.email \
+            "github-actions[bot]@users.noreply.github.com"
+
           touch README.md
           sed -i '/^> 🕒 最后运行时间:/d' README.md
-          CURRENT_TIME=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')
-          echo "> 🕒 最后运行时间: $CURRENT_TIME" >> README.md
-          git add README.md
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: 更新签到时间保活 [skip ci]" && git push)
 
-      - name: 保存当日签到结果缓存（key 带 run_id 必存，restore-keys 前缀让下次重跑取到最新一份）
+          CURRENT_TIME=$(TZ='Asia/Shanghai' \
+            date +'%Y-%m-%d %H:%M:%S')
+
+          echo "> 🕒 最后运行时间: $CURRENT_TIME" \
+            >> README.md
+
+          git add README.md
+
+          git diff --quiet \
+            && git diff --staged --quiet \
+            || (
+              git commit \
+                -m "chore: 更新签到时间保活 [skip ci]" \
+              && git push
+            )
+
+      - name: 保存当日签到结果缓存
         if: always()
         uses: actions/cache/save@v4
         with:
           path: logs
           key: hohai-state-${{ github.run_id }}
 
-      - name: 停止 sing-box
+      - name: 清理 sing-box
         if: always()
         run: |
-          if [ -f "$RUNNER_TEMP/sing-box.pid" ]; then
-            kill "$(cat "$RUNNER_TEMP/sing-box.pid")" 2>/dev/null || true
-          fi
+          pkill -f sing-box || true
+          rm -f \
+            sing-box \
+            sing-box-config.json \
+            sing-box.log
