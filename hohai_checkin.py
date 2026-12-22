@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""HOHAI 每日签到（SeleniumBase UC + sing-box 固定出口，参考 Auto-Renew-Bothosting 的出口与点击方式）"""
 
 from __future__ import annotations
 
@@ -10,12 +11,9 @@ import json
 import os
 import random
 import re
-import socket
 import subprocess
 import sys
-import tempfile
 import time
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -23,6 +21,11 @@ try:
     import requests
 except ImportError:
     sys.exit("缺少依赖：pip install requests")
+
+try:
+    from seleniumbase import SB
+except ImportError:
+    SB = None
 
 ROOT = Path(__file__).resolve().parent
 LOG_DIR = ROOT / "logs"
@@ -33,24 +36,12 @@ try:
 except Exception:
     pass
 
-try:
-    from patchright.sync_api import sync_playwright
-    ENGINE = "patchright"
-except ImportError:
-    try:
-        from playwright.sync_api import sync_playwright
-        ENGINE = "playwright"
-    except ImportError:
-        sync_playwright = None
-        ENGINE = None
-
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/141.0.0.0 Safari/537.36"
 )
 
-CF_IFRAME = 'iframe[src*="challenges.cloudflare.com"]'
 CARD = '[data-checkin-card="dashboard"]'
 
 ACCOUNT_OVERRIDE_KEYS = (
@@ -60,126 +51,118 @@ ACCOUNT_OVERRIDE_KEYS = (
     "tg_proxy",
     "headless",
     "timeout",
-    "use_cdp",
 )
 
 READ_TOKEN_JS = """
-() => {
-  try {
-    if (window.__vtLast && window.__vtLast.length > 30) {
-      return window.__vtLast;
-    }
-  } catch (e) {}
-
-  try {
-    if (
-      window.turnstile &&
-      typeof window.turnstile.getResponse === 'function'
-    ) {
-      let token = null;
-
-      try {
-        token = window.turnstile.getResponse();
-      } catch (e) {}
-
-      if (token && token.length > 30) {
-        return token;
-      }
-
-      for (let i = 0; i < 6; i++) {
-        try {
-          const value = window.turnstile.getResponse(String(i));
-          if (value && value.length > 30) {
-            return value;
-          }
-        } catch (e) {}
-      }
-    }
-  } catch (e) {}
-
-  const inputs = document.querySelectorAll(
-    'input[name="cf-turnstile-response"], input[id$="_response"]'
-  );
-
-  for (const element of inputs) {
-    if (element.value && element.value.length > 30) {
-      return element.value;
-    }
-  }
-
-  return null;
-}
-"""
-
-STEALTH_JS = """
 try {
-  Object.defineProperty(navigator, 'webdriver', {
-    get: () => undefined
-  });
-} catch (e) {}
-"""
-
-HOOK_JS = """
-(() => {
-  window.__vtLast = null;
-  window.__vtEvents = [];
-
-  const wrap = () => {
-    const turnstile = window.turnstile;
-
-    if (!turnstile || turnstile.__hooked) {
-      return false;
-    }
+  if (
+    window.turnstile &&
+    typeof window.turnstile.getResponse === 'function'
+  ) {
+    var token = null;
 
     try {
-      const originalRender = turnstile.render.bind(turnstile);
+      token = window.turnstile.getResponse();
+    } catch (e) {}
 
-      turnstile.render = function (element, options) {
-        const wrappedOptions = Object.assign({}, options || {});
-        const callback = wrappedOptions.callback;
-
-        wrappedOptions.callback = function (token) {
-          window.__vtLast = token;
-
-          try {
-            window.__vtEvents.push('callback');
-          } catch (e) {}
-
-          try {
-            callback && callback(token);
-          } catch (e) {}
-        };
-
-        const errorCallback = wrappedOptions['error-callback'];
-
-        wrappedOptions['error-callback'] = function () {
-          try {
-            window.__vtEvents.push('error');
-          } catch (e) {}
-
-          try {
-            errorCallback && errorCallback();
-          } catch (e) {}
-        };
-
-        return originalRender(element, wrappedOptions);
-      };
-
-      turnstile.__hooked = true;
-      return true;
-    } catch (e) {
-      return false;
+    if (token && token.length > 30) {
+      return token;
     }
-  };
 
-  const interval = setInterval(() => {
-    if (wrap()) {
-      clearInterval(interval);
+    for (var i = 0; i < 6; i++) {
+      try {
+        var value = window.turnstile.getResponse(String(i));
+        if (value && value.length > 30) {
+          return value;
+        }
+      } catch (e) {}
     }
-  }, 100);
+  }
+} catch (e) {}
 
-  setTimeout(() => clearInterval(interval), 60000);
-})();
+var inputs = document.querySelectorAll(
+  'input[name="cf-turnstile-response"], input[id$="_response"]'
+);
+
+for (var j = 0; j < inputs.length; j++) {
+  if (inputs[j].value && inputs[j].value.length > 30) {
+    return inputs[j].value;
+  }
+}
+
+return null;
+"""
+
+TS_COORDS_JS = """
+var frames = document.querySelectorAll(
+  'iframe[src*="challenges.cloudflare.com"]'
+);
+var hit = null;
+var bestArea = 0;
+
+for (var i = 0; i < frames.length; i++) {
+  var rect = frames[i].getBoundingClientRect();
+  var area = rect.width * rect.height;
+
+  if (rect.width > 10 && rect.height > 10 && area > bestArea) {
+    bestArea = area;
+    hit = frames[i];
+  }
+}
+
+if (!hit) {
+  return null;
+}
+
+var box = hit.getBoundingClientRect();
+
+return {
+  cx: Math.round(box.left + Math.min(30, box.width / 2)),
+  cy: Math.round(box.top + box.height / 2),
+  screenX: window.screenX || 0,
+  screenY: window.screenY || 0,
+  outerHeight: window.outerHeight || 0,
+  innerHeight: window.innerHeight || 0
+};
+"""
+
+SUBMIT_JS = """
+var done = arguments[arguments.length - 1];
+var authToken = arguments[0];
+var verificationToken = arguments[1];
+
+fetch('/api/checkin', {
+  method: 'POST',
+  headers: {
+    'Authorization': 'Bearer ' + authToken,
+    'Content-Type': 'application/json'
+  },
+  body: JSON.stringify({
+    verificationToken: verificationToken
+  })
+})
+  .then(function (response) {
+    return response.text().then(function (text) {
+      var body;
+
+      try {
+        body = JSON.parse(text);
+      } catch (e) {
+        body = { _raw: text.slice(0, 300) };
+      }
+
+      done({
+        status: response.status,
+        body: body
+      });
+    });
+  })
+  .catch(function (error) {
+    done({
+      status: 0,
+      body: { message: String(error) }
+    });
+  });
 """
 
 STATE = {
@@ -242,11 +225,7 @@ def _mask_account(username: str) -> str:
 def _display_label(label: str, username: str) -> str:
     label = (label or "").strip()
 
-    if (
-        not label
-        or label == username
-        or "@" in label
-    ):
+    if not label or label == username or "@" in label:
         return _mask_account(username)
 
     return label
@@ -297,6 +276,7 @@ def load_config() -> dict:
         "TG_BOT_TOKEN": "tg_bot_token",
         "TG_CHAT_ID": "tg_chat_id",
         "TG_PROXY": "tg_proxy",
+        "HOHAI_PROXY_SERVER": "proxy",
         "PROXY_SERVER": "proxy",
     }
 
@@ -367,10 +347,7 @@ def load_accounts(config: dict) -> list[dict]:
     ).strip()
 
     if env_accounts:
-        for item in re.split(
-            r"[;\r\n]+",
-            env_accounts,
-        ):
+        for item in re.split(r"[;\r\n]+", env_accounts):
             item = item.strip()
 
             if not item:
@@ -402,49 +379,30 @@ def load_accounts(config: dict) -> list[dict]:
         ).strip()
 
         overrides = {
-            key: parser.get(
-                section,
-                key,
-                fallback="",
-            ).strip()
+            key: parser.get(section, key, fallback="").strip()
             for key in ACCOUNT_OVERRIDE_KEYS
-            if parser.get(
-                section,
-                key,
-                fallback="",
-            ).strip()
+            if parser.get(section, key, fallback="").strip()
         }
 
         target = next(
             (
                 entry
                 for entry in entries
-                if (
-                    entry["username"] == username
-                    and username
-                )
+                if entry["username"] == username and username
             ),
             None,
         )
 
         if target:
             target["overrides"].update(overrides)
-            target["label"] = _display_label(
-                label,
-                username,
-            )
+            target["label"] = _display_label(label, username)
             log(
                 f"账号 {_mask_account(username)} "
                 "的覆盖配置已合并"
                 f"（标签 {target['label']}）"
             )
         else:
-            add(
-                label,
-                username,
-                password,
-                overrides,
-            )
+            add(label, username, password, overrides)
 
     if not entries and config.get("username"):
         add(
@@ -457,12 +415,7 @@ def load_accounts(config: dict) -> list[dict]:
 
 
 def truthy(value) -> bool:
-    return str(value).strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
 # ---------------------------------------------------------------- HTTP
@@ -488,14 +441,8 @@ def make_session(config: dict) -> requests.Session:
     return session
 
 
-def api_login(
-    session: requests.Session,
-    config: dict,
-) -> str:
-    url = (
-        config["base_url"].rstrip("/")
-        + "/api/auth/login"
-    )
+def api_login(session: requests.Session, config: dict) -> str:
+    url = config["base_url"].rstrip("/") + "/api/auth/login"
 
     response = session.post(
         url,
@@ -519,22 +466,14 @@ def api_login(
     if not token:
         raise RuntimeError(
             "登录响应缺少 token: "
-            + json.dumps(
-                data,
-                ensure_ascii=False,
-            )[:300]
+            + json.dumps(data, ensure_ascii=False)[:300]
         )
 
     user = data.get("user") or {}
-
     log(
         "登录成功："
-        + _mask_account(
-            user.get("userName")
-            or config["username"]
-        )
+        + _mask_account(user.get("userName") or config["username"])
     )
-
     return token
 
 
@@ -543,63 +482,20 @@ def api_status(
     config: dict,
     token: str,
 ) -> dict:
-    url = (
-        config["base_url"].rstrip("/")
-        + "/api/checkin/status"
-    )
-
+    url = config["base_url"].rstrip("/") + "/api/checkin/status"
     response = session.get(
         url,
-        headers={
-            "Authorization": f"Bearer {token}"
-        },
+        headers={"Authorization": f"Bearer {token}"},
         timeout=30,
     )
 
     try:
-        return (
-            response.json()
-            if response.content
-            else {}
-        )
+        return response.json() if response.content else {}
     except Exception:
         return {
             "_status": response.status_code,
             "_raw": response.text[:300],
         }
-
-
-def api_checkin(
-    session: requests.Session,
-    config: dict,
-    token: str,
-    verification_token: str,
-) -> tuple[int, dict]:
-    url = (
-        config["base_url"].rstrip("/")
-        + "/api/checkin"
-    )
-
-    response = session.post(
-        url,
-        json={
-            "verificationToken": verification_token
-        },
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        timeout=30,
-    )
-
-    try:
-        body = response.json()
-    except Exception:
-        body = {
-            "_raw": response.text[:300]
-        }
-
-    return response.status_code, body
 
 
 def notify(config: dict, text: str) -> None:
@@ -619,17 +515,11 @@ def notify(config: dict, text: str) -> None:
     session.trust_env = False
 
     if proxy:
-        session.proxies = {
-            "http": proxy,
-            "https": proxy,
-        }
+        session.proxies = {"http": proxy, "https": proxy}
 
     try:
         response = session.post(
-            (
-                "https://api.telegram.org/"
-                f"bot{bot_token}/sendMessage"
-            ),
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
             json={
                 "chat_id": chat_id,
                 "text": text,
@@ -641,385 +531,340 @@ def notify(config: dict, text: str) -> None:
         if response.status_code == 200:
             log("Telegram 已发送")
         else:
-            log(
-                "Telegram 发送失败："
-                f"{response.text[:150]}"
-            )
+            log(f"Telegram 发送失败：{response.text[:150]}")
     except Exception as exc:
         log(f"Telegram 异常：{exc}")
 
 
-# ---------------------------------------------------------------- 浏览器
+# ---------------------------------------------------------------- 浏览器工具
 
 
-def _is_login_page(page) -> bool:
+def _wait_card_sb(sb, timeout_s: float) -> bool:
+    deadline = time.time() + timeout_s
+
+    while time.time() < deadline:
+        try:
+            if sb.is_element_present(CARD):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+    return False
+
+
+def _is_login_page_sb(sb) -> bool:
     try:
         return (
-            bool(
-                page.query_selector(
-                    'input[type="password"]'
-                )
-            )
-            and bool(
-                page.query_selector(
-                    'button[type="submit"]'
-                )
-            )
+            sb.is_element_present('input[type="password"]')
+            and sb.is_element_present('button[type="submit"]')
         )
     except Exception:
         return False
 
 
-def _wait_card(page, timeout_s: float) -> bool:
-    deadline = time.time() + timeout_s
-
-    while time.time() < deadline:
-        try:
-            if page.query_selector(CARD):
-                return True
-        except Exception:
-            pass
-
-        time.sleep(0.4)
-
-    return False
-
-
-def _ui_login(page, config: dict) -> bool:
+def _ui_login_sb(sb, config: dict) -> bool:
     try:
-        if not _is_login_page(page):
-            return False
-
-        log("改用表单登录 ...")
-
-        page.fill(
-            'input[type="text"]',
-            config["username"],
-            timeout=15000,
-        )
-        page.fill(
-            'input[type="password"]',
-            config["password"],
-            timeout=15000,
-        )
-        page.click(
-            'button[type="submit"]',
-            timeout=15000,
-        )
-
+        _sb_fill(sb, 'input[type="text"]', config["username"])
+        _sb_fill(sb, 'input[type="password"]', config["password"])
+        _sb_click(sb, 'button[type="submit"]')
+        log("已提交表单登录")
         return True
     except Exception as exc:
         log(f"表单登录失败：{exc}")
         return False
 
 
-def _find_visible_cf_frames(page):
-    frames = []
+def _sb_fill(sb, selector: str, text: str) -> None:
+    try:
+        sb.type(selector, text)
+        return
+    except Exception:
+        pass
 
     try:
-        handles = page.query_selector_all(
-            CF_IFRAME
-        )
+        sb.input(selector, text)
+        return
     except Exception:
-        return frames
+        pass
 
-    for handle in handles:
+    from selenium.webdriver.common.by import By
+
+    element = sb.driver.find_element(By.CSS_SELECTOR, selector)
+    element.clear()
+    element.send_keys(text)
+
+
+def _sb_click(sb, selector: str, by=None, timeout: int = 15) -> None:
+    from selenium.webdriver.common.by import By
+
+    if by is None:
+        by = By.XPATH if selector.lstrip().startswith(("/", "(", "./")) else By.CSS_SELECTOR
+
+    sb.click(selector, by=by, timeout=timeout)
+
+
+def _click_checkin_button_sb(sb) -> bool:
+    selectors = [
+        (
+            "xpath",
+            '//*[@data-checkin-card="dashboard"]//button['
+            'contains(normalize-space(.), "立即签到")]',
+        ),
+        (
+            "xpath",
+            '//*[@data-checkin-card="dashboard"]//button',
+        ),
+        ("css selector", CARD + " button"),
+    ]
+
+    for by, selector in selectors:
         try:
-            box = handle.bounding_box()
+            from selenium.webdriver.common.by import By
 
-            if (
-                box
-                and box["width"] > 10
-                and box["height"] > 10
-            ):
-                frames.append(handle)
-        except Exception:
-            continue
-
-    return frames
-
-
-def _cf_checkbox_visible(page) -> bool:
-    for frame in page.frames:
-        if (
-            "challenges.cloudflare.com"
-            not in (frame.url or "")
-        ):
-            continue
-
-        try:
-            count = frame.locator(
-                'input[type="checkbox"]:visible'
-            ).count()
-
-            if count > 0:
-                return True
-        except Exception:
-            continue
-
-    return False
-
-
-def _click_cf(page, frame_element=None) -> bool:
-    for frame in page.frames:
-        if (
-            "challenges.cloudflare.com"
-            not in (frame.url or "")
-        ):
-            continue
-
-        try:
-            frame.locator(
-                'input[type="checkbox"]'
-            ).first.click(timeout=2500)
-
-            log("已点击 Turnstile 复选框（元素）")
+            target_by = By.XPATH if by == "xpath" else By.CSS_SELECTOR
+            sb.click(selector, by=target_by, timeout=15)
+            log("已点击「立即签到」")
             return True
         except Exception:
             continue
 
-    if frame_element is None:
-        return False
+    return False
 
+
+def _close_dialog_sb(sb) -> None:
     try:
-        try:
-            frame_element.scroll_into_view_if_needed(
-                timeout=3000
-            )
-        except Exception:
-            pass
-
-        box = frame_element.bounding_box()
-
-        if not box:
-            return False
-
-        x = (
-            box["x"]
-            + random.uniform(18, 34)
+        _sb_click(
+            sb,
+            '//*[@role="dialog"]//button[contains(., "取消")]',
+            timeout=5,
         )
-        y = (
-            box["y"]
-            + box["height"] / 2
-            + random.uniform(-4, 4)
-        )
-
-        page.mouse.move(
-            x - random.uniform(30, 60),
-            y + random.uniform(-8, 8),
-        )
-        time.sleep(
-            random.uniform(0.15, 0.4)
-        )
-
-        page.mouse.move(x, y)
-        time.sleep(
-            random.uniform(0.05, 0.2)
-        )
-
-        page.mouse.down()
-        time.sleep(
-            random.uniform(0.04, 0.1)
-        )
-        page.mouse.up()
-
-        log("已点击 Turnstile 复选框（坐标）")
-        return True
+        return
     except Exception:
-        return False
+        pass
 
-
-def _vt_events(page):
     try:
-        return page.evaluate(
-            "() => (window.__vtEvents || []).slice()"
-        )
-    except Exception:
-        return []
-
-
-def _reset_turnstile(page) -> bool:
-    try:
-        return bool(page.evaluate("""
-            () => {
-              if (!window.turnstile) return false;
-
-              try {
-                window.turnstile.reset();
-                return true;
-              } catch (e) {}
-
-              try {
-                window.turnstile.reset(
-                  'turnstile-container'
-                );
-                return true;
-              } catch (e) {}
-
-              return false;
+        sb.driver.execute_script(
+            """
+            var dialog = document.querySelector('[role="dialog"]');
+            if (dialog) {
+              var button = dialog.querySelector('button');
+              if (button) { button.click(); }
             }
-        """))
+            """
+        )
     except Exception:
-        return False
+        pass
 
 
-CHROME_CANDIDATES = [
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    os.path.expandvars(
-        r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
-    ),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
-    "/opt/google/chrome/chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-]
-
-
-def _find_chrome() -> str | None:
-    for path in CHROME_CANDIDATES:
-        if path and os.path.isfile(path):
-            return path
+def _read_token_sb(sb):
+    try:
+        value = sb.driver.execute_script(READ_TOKEN_JS)
+        if isinstance(value, str):
+            value = value.strip()
+            if len(value) > 30:
+                return value
+    except Exception:
+        pass
 
     return None
 
 
-def _free_port() -> int:
-    with socket.socket(
-        socket.AF_INET,
-        socket.SOCK_STREAM,
-    ) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _turnstile_coords_sb(sb):
+    try:
+        coords = sb.driver.execute_script(TS_COORDS_JS)
+        return coords if isinstance(coords, dict) else None
+    except Exception:
+        return None
 
 
-def _wait_cdp(
-    port: int,
-    timeout_s: float,
-) -> bool:
-    url = (
-        f"http://127.0.0.1:{port}"
-        "/json/version"
-    )
-    deadline = time.time() + timeout_s
+def _activate_window() -> None:
+    if os.name == "nt":
+        return
 
-    while time.time() < deadline:
+    for name in (
+        "chrome",
+        "chromium",
+        "Chromium",
+        "Chrome",
+        "google-chrome",
+    ):
         try:
-            with urllib.request.urlopen(
-                url,
-                timeout=1.5,
-            ) as response:
-                if response.status == 200:
-                    return True
+            result = subprocess.run(
+                [
+                    "xdotool",
+                    "search",
+                    "--onlyvisible",
+                    "--class",
+                    name,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            wids = [
+                wid
+                for wid in result.stdout.strip().split("\n")
+                if wid.strip()
+            ]
+
+            if wids:
+                subprocess.run(
+                    [
+                        "xdotool",
+                        "windowactivate",
+                        "--sync",
+                        wids[0],
+                    ],
+                    timeout=3,
+                    stderr=subprocess.DEVNULL,
+                )
+                time.sleep(0.2)
+                return
         except Exception:
-            time.sleep(0.3)
+            pass
+
+    try:
+        subprocess.run(
+            ["xdotool", "getactivewindow", "windowactivate"],
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def _system_click(x: int, y: int) -> bool:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            user32.SetCursorPos(int(x), int(y))
+            time.sleep(0.08)
+            user32.mouse_event(0x0002, 0, 0, 0, 0)
+            time.sleep(0.03)
+            user32.mouse_event(0x0004, 0, 0, 0, 0)
+            return True
+        except Exception:
+            return False
+
+    _activate_window()
+
+    try:
+        subprocess.run(
+            [
+                "xdotool",
+                "mousemove",
+                "--sync",
+                str(int(x)),
+                str(int(y)),
+            ],
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.15)
+        subprocess.run(
+            ["xdotool", "click", "1"],
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except Exception:
+        try:
+            subprocess.run(
+                f"xdotool mousemove {int(x)} {int(y)} click 1",
+                shell=True,
+                timeout=3,
+            )
+            return True
+        except Exception:
+            return False
+
+
+def _click_turnstile_sb(sb, coords: dict) -> bool:
+    try:
+        cx = int(coords.get("cx", 0))
+        cy = int(coords.get("cy", 0))
+        ax = cx + int(coords.get("screenX", 0))
+        ay = (
+            cy
+            + int(coords.get("screenY", 0))
+            + int(coords.get("outerHeight", 0))
+            - int(coords.get("innerHeight", 0))
+        )
+        log(f"底层点击 Turnstile ({ax}, {ay})")
+
+        if _system_click(ax, ay):
+            return True
+    except Exception as exc:
+        log(f"底层点击失败：{exc}")
+
+    try:
+        if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
+            cx = int(coords.get("cx", 0))
+            cy = int(coords.get("cy", 0))
+            log(f"CDP 坐标点击 Turnstile ({cx}, {cy})")
+            sb.cdp.gui_click_x_y(cx, cy)
+            return True
+    except Exception:
+        pass
+
+    try:
+        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
+            log("兜底调用 sb.cdp.click_captcha()")
+            sb.cdp.click_captcha()
+            return True
+    except Exception:
+        pass
 
     return False
 
 
-def _launch_cdp_chrome(
-    playwright,
-    config: dict,
-    proxy_arg,
-):
-    executable = _find_chrome()
+def _reset_turnstile_sb(sb) -> bool:
+    try:
+        return bool(sb.driver.execute_script(
+            """
+            if (!window.turnstile) return false;
+            try {
+              window.turnstile.reset();
+              return true;
+            } catch (e) {}
+            try {
+              window.turnstile.reset('turnstile-container');
+              return true;
+            } catch (e) {}
+            return false;
+            """
+        ))
+    except Exception:
+        return False
 
-    if not executable:
-        return None, None, None, None
 
-    port = _free_port()
-    profile = tempfile.mkdtemp(
-        prefix="hohai_profile_"
-    )
-
-    args = [
-        executable,
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={profile}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--start-maximized",
-        "--window-size=1920,1080",
-        "--disable-infobars",
-        "--hide-crash-restore-bubble",
-        "--disable-dev-shm-usage",
-        "--lang=zh-CN",
-        "--disable-features=Translate",
-    ]
-
-    if truthy(
-        os.environ.get(
-            "HOHAI_NO_SANDBOX",
-            "",
+def _browser_submit(sb, auth_token: str, verification_token: str) -> dict:
+    try:
+        data = sb.driver.execute_async_script(
+            SUBMIT_JS,
+            auth_token,
+            verification_token,
         )
-    ):
-        args.append("--no-sandbox")
-
-    if proxy_arg:
-        args.append(
-            "--proxy-server="
-            + proxy_arg["server"]
-        )
-    else:
-        args.append("--no-proxy-server")
-
-    args.append("about:blank")
-
-    process = subprocess.Popen(
-        args,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    if not _wait_cdp(port, 40):
-        try:
-            process.terminate()
-        except Exception:
-            pass
-
-        return None, None, None, None
-
-    browser = (
-        playwright.chromium.connect_over_cdp(
-            f"http://127.0.0.1:{port}"
-        )
-    )
-
-    context = (
-        browser.contexts[0]
-        if browser.contexts
-        else browser.new_context()
-    )
-
-    page = (
-        context.pages[0]
-        if context.pages
-        else context.new_page()
-    )
-
-    page.set_default_timeout(30000)
-
-    proxy_text = (
-        "走代理 " + proxy_arg["server"]
-        if proxy_arg
-        else "直连不走系统代理"
-    )
-
-    log(
-        "已接管真实 Chrome"
-        f"（CDP {port}，"
-        f"无自动化标记，{proxy_text}）"
-    )
-
-    return browser, context, page, process
+        if isinstance(data, dict):
+            return data
+        return {
+            "status": 0,
+            "body": {"message": "浏览器提交无响应"},
+        }
+    except Exception as exc:
+        return {
+            "status": 0,
+            "body": {"message": f"浏览器提交异常：{exc}"},
+        }
 
 
-def browser_checkin(
-    config: dict,
-    token: str,
-) -> dict:
+# ---------------------------------------------------------------- 浏览器签到
+
+
+def browser_checkin(config: dict, token: str) -> dict:
     result = {
         "ok": False,
         "already": False,
@@ -1028,518 +873,163 @@ def browser_checkin(
         "reason": "",
     }
 
-    if sync_playwright is None:
+    if SB is None:
         result["reason"] = (
-            "未安装 patchright/playwright"
+            "未安装 seleniumbase（pip install seleniumbase）"
         )
         return result
 
     base = config["base_url"].rstrip("/")
-    headless = truthy(
-        config.get("headless")
-    )
-    budget = max(
-        60,
-        int(config.get("timeout") or 180),
-    )
+    headless = truthy(config.get("headless"))
+    budget = max(60, int(config.get("timeout") or 180))
+    proxy = (config.get("proxy") or "").strip()
 
-    proxy_arg = (
-        {"server": config["proxy"]}
-        if config.get("proxy")
-        else None
-    )
+    sb_kwargs = {
+        "uc": True,
+        "headless": headless,
+        "locale_code": "zh-CN",
+    }
 
-    use_cdp = (
-        truthy(
-            config.get("use_cdp", "true")
-        )
-        and not headless
-    )
+    if proxy:
+        sb_kwargs["proxy"] = proxy
+        log(f"SeleniumBase UC 使用代理：{proxy}")
 
-    with sync_playwright() as playwright:
-        chrome_process = None
-        browser = None
-        context = None
-        page = None
-
-        if use_cdp:
-            (
-                browser,
-                context,
-                page,
-                chrome_process,
-            ) = _launch_cdp_chrome(
-                playwright,
-                config,
-                proxy_arg,
-            )
-
-        if browser is None:
-            launch_kwargs = {
-                "headless": headless,
-                "args": ["--disable-infobars"],
-            }
-
+    try:
+        with SB(**sb_kwargs) as sb:
             try:
-                browser = (
-                    playwright.chromium.launch(
-                        channel="chrome",
-                        **launch_kwargs,
-                    )
-                )
-            except Exception:
-                log(
-                    "未找到系统 Chrome，"
-                    "回退到内置 Chromium"
-                )
-                browser = (
-                    playwright.chromium.launch(
-                        **launch_kwargs
-                    )
-                )
-
-        if page is None:
-            context = browser.new_context(
-                viewport=None,
-                locale="zh-CN",
-                timezone_id="Asia/Shanghai",
-                proxy=proxy_arg,
-            )
-
-            context.add_init_script(
-                STEALTH_JS
-            )
-            context.add_init_script(
-                HOOK_JS
-            )
-
-            page = context.new_page()
-            page.set_default_timeout(30000)
-
-        def on_console(message):
-            try:
-                text = (
-                    message.text or ""
-                ).lower()
-
-                if (
-                    (
-                        "turnstile" in text
-                        or "cloudflare" in text
-                        or "challenge" in text
-                    )
-                    and message.type in (
-                        "error",
-                        "warning",
-                    )
-                ):
-                    log(
-                        "[console] "
-                        + message.text[:180]
-                    )
+                sb.driver.set_script_timeout(40)
             except Exception:
                 pass
 
-        page.on("console", on_console)
-
-        hits: list[dict] = []
-
-        def on_response(response):
-            try:
-                if (
-                    response.request.method.upper()
-                    != "POST"
-                ):
-                    return
-
-                path = (
-                    response.url
-                    .split("?")[0]
-                    .rstrip("/")
-                )
-
-                if not path.endswith(
-                    "/api/checkin"
-                ):
-                    return
-            except Exception:
-                return
-
-            try:
-                body = response.json()
-            except Exception:
-                body = {
-                    "_raw": "<响应体读取失败>"
-                }
-
-            hits.append({
-                "status": response.status,
-                "body": body,
-            })
-
-            log(
-                "捕获签到响应 "
-                f"POST HTTP {response.status}: "
-                + json.dumps(
-                    body,
-                    ensure_ascii=False,
-                )[:300]
-            )
-
-        page.on("response", on_response)
-
-        try:
             log("打开登录页并注入 token ...")
+            sb.open(base + "/login")
 
-            page.goto(
-                base + "/login",
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
+            try:
+                sb.wait_for_ready_state_complete()
+            except Exception:
+                pass
 
-            page.evaluate(
-                """
-                (token) => {
-                  localStorage.setItem(
-                    'auth_token',
-                    token
-                  );
-                }
-                """,
+            sb.driver.execute_script(
+                "window.localStorage.setItem('auth_token', arguments[0]);",
                 token,
             )
 
-            page.goto(
-                base + "/dashboard",
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
+            sb.open(base + "/dashboard")
 
-            entered = _wait_card(page, 40)
+            try:
+                sb.wait_for_ready_state_complete()
+            except Exception:
+                pass
 
-            if (
-                not entered
-                and _is_login_page(page)
-            ):
-                log(
-                    "token 未被接受，"
-                    "回退到表单登录"
+            try:
+                chrome_ip = sb.driver.execute_async_script(
+                    """
+                    var done = arguments[arguments.length - 1];
+                    fetch('https://api.ipify.org')
+                      .then(function (r) { return r.text(); })
+                      .then(function (t) { done((t || '').trim()); })
+                      .catch(function () { done(''); });
+                    """
                 )
 
-                if _ui_login(page, config):
-                    entered = _wait_card(
-                        page,
-                        60,
-                    )
+                if chrome_ip:
+                    log(f"Chrome 实际出口 IP：{chrome_ip}")
+            except Exception as exc:
+                log(f"Chrome 出口 IP 检测失败：{exc}")
+
+            entered = _wait_card_sb(sb, 40)
+
+            if not entered and _is_login_page_sb(sb):
+                log("token 未被接受，回退到表单登录")
+
+                if _ui_login_sb(sb, config):
+                    entered = _wait_card_sb(sb, 60)
 
             if not entered:
                 result["reason"] = (
-                    "未进入面板："
-                    "token 失效或账号密码错误"
+                    "未进入面板：token 失效或账号密码错误"
                 )
                 return result
 
             log("已进入面板")
 
-            card_text = page.locator(
-                CARD
-            ).inner_text()
+            try:
+                card_text = sb.get_text(CARD)
+            except Exception:
+                card_text = ""
 
             if "今日已签到" in card_text:
-                result.update(
-                    ok=True,
-                    already=True,
-                )
-                log(
-                    "今日已签到，"
-                    "随后关闭浏览器"
-                )
+                result.update(ok=True, already=True)
+                log("今日已签到，随后关闭浏览器")
                 return result
 
-            clicked = False
-
-            for selector in (
-                f'{CARD} button:has-text("立即签到")',
-                f"{CARD} button",
-            ):
-                try:
-                    button = page.locator(
-                        selector
-                    ).first
-
-                    button.wait_for(
-                        state="visible",
-                        timeout=15000,
-                    )
-                    button.scroll_into_view_if_needed()
-                    button.click(timeout=15000)
-
-                    clicked = True
-                    log("已点击「立即签到」")
-                    break
-                except Exception:
-                    continue
-
-            if not clicked:
-                result["reason"] = (
-                    "未找到「立即签到」按钮"
-                )
+            if not _click_checkin_button_sb(sb):
+                result["reason"] = "未找到「立即签到」按钮"
                 return result
 
             deadline = time.time() + budget
-            verification_token = None
-            errors_handled = 0
-            next_click = time.time() + 1.5
-            last_note = 0.0
+            next_click = time.time() + 3
+            last_dialog = ""
             reopened = 0
+            last_note = 0.0
 
             while time.time() < deadline:
                 try:
-                    for hit in hits:
-                        body = hit["body"]
-
-                        if (
-                            hit["status"] == 200
-                            and body.get("success")
-                            and (
-                                "hasCheckedInToday"
-                                not in body
-                            )
-                        ):
-                            result.update(
-                                ok=True,
-                                amount=body.get(
-                                    "amount"
-                                ),
-                                currency=body.get(
-                                    "currencyUnit"
-                                ),
-                                reason="前端提交成功",
-                            )
-
-                            if (
-                                body.get("balance")
-                                is not None
-                            ):
-                                result["balance"] = (
-                                    body.get("balance")
-                                )
-
-                            log(
-                                "签到成功，奖励 "
-                                f"{body.get('amount')} "
-                                f"{body.get('currencyUnit')}，"
-                                f"余额 {body.get('balance')}"
-                            )
+                    try:
+                        if "今日已签到" in sb.get_text(CARD):
+                            result.update(ok=True, already=True)
+                            log("卡片显示「今日已签到」")
                             return result
+                    except Exception:
+                        pass
 
-                        if (
-                            hit["status"] == 400
-                            and body.get(
-                                "hasCheckedIn"
-                            )
-                        ):
-                            result.update(
-                                ok=True,
-                                already=True,
-                                amount=body.get(
-                                    "amount"
-                                ),
-                            )
+                    verify_token = _read_token_sb(sb)
 
-                            if (
-                                body.get("balance")
-                                is not None
-                            ):
-                                result["balance"] = (
-                                    body.get("balance")
-                                )
-
-                            log(
-                                "重复签到：今日已签到"
-                            )
-                            return result
-
-                    if (
-                        "今日已签到"
-                        in page.locator(
-                            CARD
-                        ).inner_text()
-                    ):
-                        successful_hits = [
-                            hit
-                            for hit in hits
-                            if hit["status"] == 200
-                        ]
-
-                        if successful_hits:
-                            body = (
-                                successful_hits[-1]
-                                ["body"]
-                            )
-                            result.update(
-                                ok=True,
-                                amount=body.get(
-                                    "amount"
-                                ),
-                            )
-
-                            if (
-                                body.get("balance")
-                                is not None
-                            ):
-                                result["balance"] = (
-                                    body.get("balance")
-                                )
-                        else:
-                            result.update(
-                                ok=True,
-                                already=True,
-                            )
-
-                        log(
-                            "卡片显示「今日已签到」"
-                        )
-                        return result
-
-                    verification_token = (
-                        page.evaluate(
-                            READ_TOKEN_JS
-                        )
-                    )
-
-                    if verification_token:
+                    if verify_token:
                         log(
                             "已取得 Turnstile token"
-                            f"（{len(verification_token)} 字节）"
+                            f"（{len(verify_token)} 字节）"
                         )
-
-                        time.sleep(2)
-
-                        if hits:
-                            continue
+                        time.sleep(1)
+                        log("在浏览器内调用 /api/checkin")
+                        submitted = _browser_submit(
+                            sb,
+                            token,
+                            verify_token,
+                        )
+                        status = int(submitted.get("status") or 0)
+                        body = submitted.get("body") or {}
 
                         log(
-                            "前端未自动提交，"
-                            "在浏览器内调用 /api/checkin"
-                        )
-
-                        submitted = page.evaluate(
-                            """
-                            async ({
-                              authToken,
-                              verificationToken
-                            }) => {
-                              try {
-                                const response = await fetch(
-                                  '/api/checkin',
-                                  {
-                                    method: 'POST',
-                                    headers: {
-                                      'Authorization':
-                                        'Bearer ' + authToken,
-                                      'Content-Type':
-                                        'application/json'
-                                    },
-                                    body: JSON.stringify({
-                                      verificationToken
-                                    })
-                                  }
-                                );
-
-                                const text =
-                                  await response.text();
-
-                                let body;
-
-                                try {
-                                  body = JSON.parse(text);
-                                } catch (e) {
-                                  body = {
-                                    _raw: text.slice(0, 300)
-                                  };
-                                }
-
-                                return {
-                                  status: response.status,
-                                  body
-                                };
-                              } catch (e) {
-                                return {
-                                  status: 0,
-                                  body: {
-                                    message: String(e)
-                                  }
-                                };
-                              }
-                            }
-                            """,
-                            {
-                                "authToken": token,
-                                "verificationToken": (
-                                    verification_token
-                                ),
-                            },
-                        )
-
-                        status = submitted["status"]
-                        body = submitted["body"]
-
-                        log(
-                            "浏览器内签到响应 "
-                            f"HTTP {status}: "
+                            f"浏览器内签到响应 HTTP {status}: "
                             + json.dumps(
                                 body,
                                 ensure_ascii=False,
                             )[:300]
                         )
 
-                        if (
-                            status == 200
-                            and body.get("success")
-                        ):
+                        if status == 200 and body.get("success"):
                             result.update(
                                 ok=True,
-                                amount=body.get(
-                                    "amount"
-                                ),
-                                currency=body.get(
-                                    "currencyUnit"
-                                ),
+                                amount=body.get("amount"),
+                                currency=body.get("currencyUnit"),
                                 reason="浏览器内提交成功",
                             )
 
-                            if (
-                                body.get("balance")
-                                is not None
-                            ):
-                                result["balance"] = (
-                                    body.get("balance")
-                                )
+                            if body.get("balance") is not None:
+                                result["balance"] = body.get("balance")
 
                             return result
 
-                        if (
-                            status == 400
-                            and body.get(
-                                "hasCheckedIn"
-                            )
-                        ):
+                        if status == 400 and body.get("hasCheckedIn"):
                             result.update(
                                 ok=True,
                                 already=True,
-                                amount=body.get(
-                                    "amount"
-                                ),
+                                amount=body.get("amount"),
                             )
 
-                            if (
-                                body.get("balance")
-                                is not None
-                            ):
-                                result["balance"] = (
-                                    body.get("balance")
-                                )
+                            if body.get("balance") is not None:
+                                result["balance"] = body.get("balance")
 
                             return result
 
@@ -1547,196 +1037,89 @@ def browser_checkin(
                             body.get("message")
                             or body.get("error")
                             or body.get("_raw")
-                            or (
-                                "浏览器内提交失败 "
-                                f"HTTP {status}"
-                            )
+                            or f"浏览器内提交失败 HTTP {status}"
                         )
                         return result
 
-                    if (
-                        time.time() - last_note > 10
-                    ):
+                    dialog_text = ""
+                    dialog_visible = False
+
+                    try:
+                        dialog_visible = sb.is_element_present('[role="dialog"]')
+                        if dialog_visible:
+                            dialog_text = sb.get_text('[role="dialog"]') or ""
+                            dialog_text = re.sub(
+                                r"\s+",
+                                " ",
+                                dialog_text,
+                            ).strip()
+                    except Exception:
+                        pass
+
+                    if time.time() - last_note > 10:
                         last_note = time.time()
+                        if dialog_text:
+                            log(f"弹窗：{dialog_text[:160]}")
 
-                        try:
-                            dialog = page.locator(
-                                '[role="dialog"]'
-                            )
-
-                            if dialog.count():
-                                text = (
-                                    dialog.first
-                                    .inner_text()
-                                    .replace(
-                                        "\n",
-                                        " / ",
-                                    )[:140]
-                                )
-                                log(f"弹窗：{text}")
-                        except Exception:
-                            pass
-
-                    frames = (
-                        _find_visible_cf_frames(
-                            page
+                    failed = any(
+                        text in dialog_text
+                        for text in (
+                            "验证失败",
+                            "验证错误",
+                            "请重试",
+                            "验证已过期",
                         )
                     )
 
-                    if (
-                        frames
-                        and _cf_checkbox_visible(
-                            page
-                        )
-                        and time.time() >= next_click
-                    ):
-                        if _click_cf(
-                            page,
-                            frames[-1],
-                        ):
-                            next_click = (
-                                time.time() + 6
-                            )
-                            time.sleep(
-                                random.uniform(3, 5)
-                            )
-                            continue
+                    if failed and dialog_text != last_dialog:
+                        last_dialog = dialog_text
+                        log("Turnstile 返回验证失败，重置组件重试")
 
-                    errors = _vt_events(
-                        page
-                    ).count("error")
-
-                    if errors > errors_handled:
-                        errors_handled = errors
-
-                        log(
-                            "Turnstile 返回验证失败，"
-                            "重置组件重试"
-                        )
-
-                        if (
-                            not _reset_turnstile(
-                                page
-                            )
-                            and reopened < 3
-                        ):
+                        if not _reset_turnstile_sb(sb) and reopened < 3:
                             reopened += 1
-
                             log(
-                                "重置无效，"
-                                "关闭弹窗重新打开"
+                                "重置无效，关闭弹窗重新打开"
                                 f"（第 {reopened} 次）"
                             )
-
-                            try:
-                                page.locator(
-                                    '[role="dialog"] '
-                                    'button:has-text("取消")'
-                                ).first.click(
-                                    timeout=5000
-                                )
-                            except Exception:
-                                page.keyboard.press(
-                                    "Escape"
-                                )
-
+                            _close_dialog_sb(sb)
                             time.sleep(2)
+                            _click_checkin_button_sb(sb)
 
-                            try:
-                                page.locator(
-                                    f"{CARD} button"
-                                ).first.click(
-                                    timeout=10000
-                                )
-                            except Exception:
-                                pass
-
-                        next_click = (
-                            time.time() + 3
-                        )
+                        next_click = time.time() + 5
                         time.sleep(2)
+                        continue
+
+                    if not failed:
+                        last_dialog = ""
+
+                    if not failed and time.time() >= next_click:
+                        coords = _turnstile_coords_sb(sb)
+                        if coords and _click_turnstile_sb(sb, coords):
+                            next_click = time.time() + 10
+                            continue
 
                     time.sleep(1)
 
                 except Exception as exc:
-                    message = str(exc)
+                    message = str(exc).lower()
 
                     if (
                         "has been closed" in message
-                        or "Target closed" in message
-                        or "Target page" in message
+                        or "target closed" in message
+                        or "no such window" in message
                     ):
-                        result["reason"] = (
-                            "浏览器窗口被关闭，"
-                            "流程中断"
-                        )
+                        result["reason"] = "浏览器窗口被关闭，流程中断"
                         return result
 
-                    raise
+                    log(f"浏览器循环异常：{exc}")
+                    time.sleep(1)
 
-            bad_hits = [
-                hit
-                for hit in hits
-                if not (
-                    hit["status"] == 200
-                    and hit["body"].get(
-                        "success"
-                    )
-                )
-            ]
-
-            if bad_hits:
-                bad = bad_hits[-1]
-                body = bad["body"]
-
-                detail = (
-                    body.get("message")
-                    or body.get("error")
-                    or str(body)[:120]
-                )
-
-                result["reason"] = (
-                    "签到请求被拒 "
-                    f"HTTP {bad['status']}: "
-                    f"{detail}"
-                )
-            else:
-                result["reason"] = (
-                    "等待签到结果超时"
-                    "（Turnstile 未通过）"
-                )
-
-            result["turnstile_token"] = (
-                verification_token
-            )
+            result["reason"] = "等待签到结果超时（Turnstile 未通过）"
             return result
 
-        except Exception as exc:
-            result["reason"] = (
-                f"浏览器流程异常：{exc}"
-            )
-            return result
-
-        finally:
-            try:
-                if browser is not None:
-                    browser.close()
-            except Exception:
-                pass
-
-            if chrome_process is not None:
-                try:
-                    chrome_process.terminate()
-                    chrome_process.wait(
-                        timeout=10
-                    )
-                except Exception:
-                    try:
-                        chrome_process.kill()
-                    except Exception:
-                        pass
-
-                log("真实 Chrome 已退出")
+    except Exception as exc:
+        result["reason"] = f"浏览器流程异常：{exc}"
+        return result
 
 
 # ---------------------------------------------------------------- 单账号流程
@@ -1754,17 +1137,10 @@ def run_account(config: dict, args) -> dict:
     }
 
     session = make_session(config)
-
-    expected_ip = os.environ.get(
-        "HOHAI_EXPECTED_IP",
-        "",
-    ).strip()
+    expected_ip = os.environ.get("HOHAI_EXPECTED_IP", "").strip()
 
     if expected_ip and not config.get("proxy"):
-        result["reason"] = (
-            "已要求固定出口，"
-            "但未检测到 PROXY_SERVER"
-        )
+        result["reason"] = "已要求固定出口，但未检测到 PROXY_SERVER"
         log(result["reason"])
         return result
 
@@ -1774,27 +1150,17 @@ def run_account(config: dict, args) -> dict:
                 "https://api.ipify.org",
                 timeout=20,
             ).text.strip()
+            log(f"当前签到出口 IP：{actual_ip}")
 
-            log(
-                "当前签到出口 IP："
-                + actual_ip
-            )
-
-            if (
-                expected_ip
-                and actual_ip != expected_ip
-            ):
+            if expected_ip and actual_ip != expected_ip:
                 result["reason"] = (
-                    "签到出口 IP 不一致："
-                    f"实际 {actual_ip}，"
+                    f"签到出口 IP 不一致：实际 {actual_ip}，"
                     f"期望 {expected_ip}"
                 )
                 log(result["reason"])
                 return result
         except Exception as exc:
-            result["reason"] = (
-                f"获取签到出口 IP 失败：{exc}"
-            )
+            result["reason"] = f"获取签到出口 IP 失败：{exc}"
             log(result["reason"])
             return result
 
@@ -1805,49 +1171,25 @@ def run_account(config: dict, args) -> dict:
     ).strip()
 
     if token:
-        log(
-            "使用外部传入的 auth_token，"
-            "跳过登录"
-        )
+        log("使用外部传入的 auth_token，跳过登录")
     else:
-        if (
-            not config["username"]
-            or not config["password"]
-        ):
+        if not config["username"] or not config["password"]:
             result["reason"] = (
-                "缺少账号或密码"
-                "（config.ini [accounts] / "
-                "HOHAI_ACCOUNTS / "
-                "HOHAI_USERNAME）"
+                "缺少账号或密码（config.ini [accounts] / "
+                "HOHAI_ACCOUNTS / HOHAI_USERNAME）"
             )
             log(result["reason"])
             return result
 
         try:
-            token = api_login(
-                session,
-                config,
-            )
+            token = api_login(session, config)
         except Exception as exc:
             log(str(exc))
-            result["reason"] = (
-                f"登录异常：{exc}"
-            )
+            result["reason"] = f"登录异常：{exc}"
             return result
 
-    status = api_status(
-        session,
-        config,
-        token,
-    )
-
-    log(
-        "签到状态："
-        + json.dumps(
-            status,
-            ensure_ascii=False,
-        )[:300]
-    )
+    status = api_status(session, config, token)
+    log("签到状态：" + json.dumps(status, ensure_ascii=False)[:300])
 
     if status.get("hasCheckedInToday"):
         result.update(
@@ -1855,9 +1197,7 @@ def run_account(config: dict, args) -> dict:
             ok=True,
             already=True,
             amount=status.get("amount"),
-            currency=status.get(
-                "currencyUnit"
-            ),
+            currency=status.get("currencyUnit"),
         )
         log("今日已签到")
         return result
@@ -1865,162 +1205,48 @@ def run_account(config: dict, args) -> dict:
     if args.status:
         result.update(
             code=0,
-            ok=status.get(
-                "hasCheckedInToday"
-            ),
+            ok=status.get("hasCheckedInToday"),
             reason="仅查询模式",
         )
         log("仅查询模式，结束")
         return result
 
-    browser_result = browser_checkin(
-        config,
-        token,
-    )
+    browser_result = browser_checkin(config, token)
 
-    if (
-        not browser_result.get("ok")
-        and browser_result.get(
-            "turnstile_token"
-        )
-    ):
-        log("改用 API 直接提交 ...")
-
-        code, body = api_checkin(
-            session,
-            config,
-            token,
-            browser_result[
-                "turnstile_token"
-            ],
-        )
-
-        log(
-            f"API 提交结果 HTTP {code}: "
-            + json.dumps(
-                body,
-                ensure_ascii=False,
-            )[:300]
-        )
-
-        if (
-            code == 200
-            and body.get("success")
-        ):
-            browser_result.update(
-                ok=True,
-                amount=body.get("amount"),
-                currency=body.get(
-                    "currencyUnit"
-                ),
-            )
-
-            if (
-                body.get("balance")
-                is not None
-            ):
-                browser_result["balance"] = (
-                    body.get("balance")
-                )
-
-        elif (
-            code == 400
-            and body.get("hasCheckedIn")
-        ):
-            browser_result.update(
-                ok=True,
-                already=True,
-                amount=body.get("amount"),
-            )
-
-            if (
-                body.get("balance")
-                is not None
-            ):
-                browser_result["balance"] = (
-                    body.get("balance")
-                )
-        else:
-            browser_result["reason"] = (
-                body.get("message")
-                or body.get("error")
-                or body.get("_raw")
-                or f"API 提交失败 HTTP {code}"
-            )
-
-    if (
-        browser_result.get("ok")
-        and not browser_result.get(
-            "already"
-        )
-    ):
+    if browser_result.get("ok") and not browser_result.get("already"):
         time.sleep(2)
-
-        status_after = api_status(
-            session,
-            config,
-            token,
-        )
-
+        status_after = api_status(session, config, token)
         log(
             "复核签到状态："
-            + json.dumps(
-                status_after,
-                ensure_ascii=False,
-            )[:300]
+            + json.dumps(status_after, ensure_ascii=False)[:300]
         )
 
-        if not status_after.get(
-            "hasCheckedInToday"
-        ):
+        if not status_after.get("hasCheckedInToday"):
             browser_result.update(
                 ok=False,
-                reason=(
-                    "响应看似成功，"
-                    "但复核仍是未签到"
-                ),
+                reason="响应看似成功，但复核仍是未签到",
             )
         else:
-            browser_result["amount"] = (
-                status_after.get(
-                    "amount",
-                    browser_result.get(
-                        "amount"
-                    ),
-                )
+            browser_result["amount"] = status_after.get(
+                "amount",
+                browser_result.get("amount"),
             )
-            browser_result["currency"] = (
-                status_after.get(
-                    "currencyUnit",
-                    browser_result.get(
-                        "currency"
-                    ),
-                )
+            browser_result["currency"] = status_after.get(
+                "currencyUnit",
+                browser_result.get("currency"),
             )
 
     if browser_result.get("ok"):
         result.update(
             code=0,
             ok=True,
-            already=bool(
-                browser_result.get(
-                    "already"
-                )
-            ),
-            amount=browser_result.get(
-                "amount"
-            ),
-            currency=browser_result.get(
-                "currency"
-            ),
-            balance=browser_result.get(
-                "balance"
-            ),
+            already=bool(browser_result.get("already")),
+            amount=browser_result.get("amount"),
+            currency=browser_result.get("currency"),
+            balance=browser_result.get("balance"),
         )
 
-        if not browser_result.get(
-            "already"
-        ):
+        if not browser_result.get("already"):
             log(
                 "签到成功："
                 f"+{browser_result.get('amount')} "
@@ -2029,62 +1255,48 @@ def run_account(config: dict, args) -> dict:
 
         return result
 
-    result["reason"] = (
-        browser_result.get("reason")
-        or "未知原因"
-    )
-
-    log(
-        f"签到失败：{result['reason']}"
-    )
+    result["reason"] = browser_result.get("reason") or "未知原因"
+    log(f"签到失败：{result['reason']}")
     return result
 
 
 def _acc_text(result: dict) -> str:
-    if (
-        result.get("ok")
-        and result.get("already")
-    ):
+    if result.get("ok") and result.get("already"):
         parts = ["今日已签到"]
 
         if result.get("amount") is not None:
             parts.append(
-                "今日奖励 "
-                f"+{result.get('amount')} "
-                f"{result.get('currency') or ''}"
-                .rstrip()
+                (
+                    f"今日奖励 +{result.get('amount')} "
+                    f"{result.get('currency') or ''}"
+                ).rstrip()
             )
 
         if result.get("balance") is not None:
             parts.append(
-                "当前余额 "
-                f"{result.get('balance')} "
-                f"{result.get('currency') or ''}"
-                .rstrip()
+                (
+                    f"当前余额 {result.get('balance')} "
+                    f"{result.get('currency') or ''}"
+                ).rstrip()
             )
 
         return "，".join(parts)
 
     if result.get("ok"):
         line = (
-            "签到成功，奖励 "
-            f"+{result.get('amount')} "
+            f"签到成功，奖励 +{result.get('amount')} "
             f"{result.get('currency') or ''}"
         ).rstrip()
 
         if result.get("balance") is not None:
             line += (
-                "，当前余额 "
-                f"{result['balance']} "
+                f"，当前余额 {result['balance']} "
                 f"{result.get('currency') or ''}"
             ).rstrip()
 
         return line
 
-    return (
-        "失败："
-        f"{result.get('reason') or '未知原因'}"
-    )
+    return f"失败：{result.get('reason') or '未知原因'}"
 
 
 # ---------------------------------------------------------------- 主流程
@@ -2092,12 +1304,8 @@ def _acc_text(result: dict) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description=(
-            "HOHAI 每日签到"
-            "（模拟点击，多账号）"
-        )
+        description="HOHAI 每日签到（SeleniumBase UC，多账号）"
     )
-
     parser.add_argument(
         "--status",
         action="store_true",
@@ -2116,18 +1324,12 @@ def main() -> int:
     parser.add_argument(
         "--token",
         default="",
-        help=(
-            "直接使用已有 auth_token"
-            "（跳过账号密码登录）"
-        ),
+        help="直接使用已有 auth_token（调试用）",
     )
     parser.add_argument(
         "--account",
         default="",
-        help=(
-            "只跑指定账号："
-            "标签、用户名或序号（1 起）"
-        ),
+        help="只跑指定账号：标签、用户名或序号（1 起）",
     )
     parser.add_argument(
         "--list",
@@ -2136,35 +1338,23 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-
     config = load_config()
     accounts = load_accounts(config)
 
     if args.list:
-        log(
-            f"共配置 {len(accounts)} 个账号："
-        )
+        log(f"共配置 {len(accounts)} 个账号：")
 
-        for index, account in enumerate(
-            accounts
-        ):
+        for index, account in enumerate(accounts):
             extra = (
                 "（覆盖："
-                + ", ".join(
-                    sorted(
-                        account["overrides"]
-                    )
-                )
+                + ", ".join(sorted(account["overrides"]))
                 + "）"
                 if account["overrides"]
                 else ""
             )
-
             log(
-                f"  {index + 1}. "
-                f"[{account['label']}] "
-                f"{_mask_account(account['username'])}"
-                f"{extra}"
+                f"  {index + 1}. [{account['label']}] "
+                f"{_mask_account(account['username'])}{extra}"
             )
 
         return 0
@@ -2173,13 +1363,8 @@ def main() -> int:
         key = args.account.strip()
         picked = None
 
-        if (
-            key.isdigit()
-            and 1 <= int(key) <= len(accounts)
-        ):
-            picked = [
-                accounts[int(key) - 1]
-            ]
+        if key.isdigit() and 1 <= int(key) <= len(accounts):
+            picked = [accounts[int(key) - 1]]
 
         if picked is None:
             picked = [
@@ -2192,152 +1377,91 @@ def main() -> int:
             ]
 
         if not picked:
-            log(
-                f"找不到账号：{key}"
-                "（可用 --list 查看）"
-            )
+            log(f"找不到账号：{key}（可用 --list 查看）")
             return 2
 
         accounts = picked
 
-    LOG_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     STATE["logfile"] = (
-        LOG_DIR
-        / (
-            "checkin_"
-            f"{datetime.now():%Y%m%d}.log"
-        )
+        LOG_DIR / f"checkin_{datetime.now():%Y%m%d}.log"
     )
 
     log(
         "=== HOHAI 签到开始"
-        f"（引擎 {ENGINE or '无'}，"
-        f"账号 {len(accounts)} 个）==="
+        f"（引擎 SeleniumBase UC，账号 {len(accounts)} 个）==="
     )
 
     if args.smoke:
-        if sync_playwright is None:
-            log(
-                "未安装 patchright/playwright"
-            )
+        if SB is None:
+            log("未安装 seleniumbase")
             return 1
 
-        with sync_playwright() as playwright:
-            try:
-                browser = (
-                    playwright.chromium.launch(
-                        channel="chrome",
-                        headless=False,
-                    )
-                )
+        sb_kwargs = {
+            "uc": True,
+            "headless": False,
+            "locale_code": "zh-CN",
+        }
 
-                page = (
-                    browser.new_context()
-                    .new_page()
-                )
+        if config.get("proxy"):
+            sb_kwargs["proxy"] = config["proxy"]
 
-                page.goto(
-                    config["base_url"]
-                    + "/login",
-                    wait_until="domcontentloaded",
-                    timeout=60000,
-                )
-
-                log(
-                    "浏览器可用，页面标题："
-                    + page.title()
-                )
-
-                browser.close()
-                return 0
-            except Exception as exc:
-                log(
-                    f"浏览器启动失败：{exc}"
-                )
-                return 1
+        try:
+            with SB(**sb_kwargs) as sb:
+                sb.open(config["base_url"] + "/login")
+                sb.wait_for_ready_state_complete()
+                log(f"浏览器可用，页面标题：{sb.driver.title}")
+            return 0
+        except Exception as exc:
+            log(f"浏览器启动失败：{exc}")
+            return 1
 
     if not accounts:
         log(
-            "未配置任何账号：请在 "
-            "config.ini [accounts] 段、"
-            "[account.*] 段或环境变量 "
-            "HOHAI_ACCOUNTS 中配置"
+            "未配置任何账号：请在 config.ini [accounts] 段、"
+            "[account.*] 段或环境变量 HOHAI_ACCOUNTS 中配置"
         )
         return 2
 
-    delay_raw = str(
-        config.get("account_delay")
-        or ""
-    ).strip()
-
+    delay_raw = str(config.get("account_delay") or "").strip()
     summary: list[tuple[str, dict]] = []
     started_at = time.time()
 
-    for index, account in enumerate(
-        accounts
-    ):
+    for index, account in enumerate(accounts):
         account_config = dict(config)
-        account_config.update(
-            account["overrides"]
-        )
-        account_config["username"] = (
-            account["username"]
-        )
-        account_config["password"] = (
-            account["password"]
-        )
+        account_config.update(account["overrides"])
+        account_config["username"] = account["username"]
+        account_config["password"] = account["password"]
 
         if args.headed:
-            account_config["headless"] = (
-                "false"
-            )
+            account_config["headless"] = "false"
 
         STATE["account"] = account["label"]
-
         log(
-            f"─── 账号 {index + 1}/"
-            f"{len(accounts)}："
+            f"─── 账号 {index + 1}/{len(accounts)}："
             f"{account['label']} ───"
         )
 
-        result = run_account(
-            account_config,
-            args,
-        )
-
-        summary.append(
-            (account["label"], result)
-        )
+        result = run_account(account_config, args)
+        summary.append((account["label"], result))
 
         quiet_already = (
             result.get("ok")
             and result.get("already")
-            and truthy(
-                os.environ.get(
-                    "HOHAI_QUIET_ALREADY",
-                    "",
-                )
-            )
+            and truthy(os.environ.get("HOHAI_QUIET_ALREADY", ""))
         )
 
         if quiet_already:
             log(
-                "已签到且设置了 "
-                "HOHAI_QUIET_ALREADY，"
+                "已签到且设置了 HOHAI_QUIET_ALREADY，"
                 "跳过该账号通知"
             )
         else:
             notify(
                 account_config,
                 (
-                    f"[{account['label']}] "
-                    f"HOHAI {_acc_text(result)}\n"
-                    "时间："
-                    f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+                    f"[{account['label']}] HOHAI {_acc_text(result)}\n"
+                    f"时间：{datetime.now():%Y-%m-%d %H:%M:%S}"
                 ),
             )
 
@@ -2351,35 +1475,22 @@ def main() -> int:
             except ValueError:
                 delay = random.uniform(8, 20)
 
-            log(
-                f"等待 {delay:.0f} 秒后"
-                "处理下一个账号 ..."
-            )
+            log(f"等待 {delay:.0f} 秒后处理下一个账号 ...")
             time.sleep(delay)
 
     STATE["account"] = None
 
     success_count = sum(
-        1
-        for _, result in summary
-        if result.get("code") == 0
+        1 for _, result in summary if result.get("code") == 0
     )
-
     lines = [
-        (
-            "✓"
-            if result.get("code") == 0
-            else "✗"
-        )
+        ("✓" if result.get("code") == 0 else "✗")
         + f" {label}：{_acc_text(result)}"
         for label, result in summary
     ]
-
     headline = (
-        "HOHAI 多账号签到汇总："
-        f"{success_count}/{len(summary)} 成功"
-        f"（用时 "
-        f"{time.time() - started_at:.0f} 秒）"
+        f"HOHAI 多账号签到汇总：{success_count}/{len(summary)} 成功"
+        f"（用时 {time.time() - started_at:.0f} 秒）"
     )
 
     log(headline)
@@ -2394,16 +1505,11 @@ def main() -> int:
                 headline
                 + "\n"
                 + "\n".join(lines)
-                + "\n时间："
-                f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+                + f"\n时间：{datetime.now():%Y-%m-%d %H:%M:%S}"
             ),
         )
 
-    return (
-        0
-        if success_count == len(summary)
-        else 1
-    )
+    return 0 if success_count == len(summary) else 1
 
 
 if __name__ == "__main__":
